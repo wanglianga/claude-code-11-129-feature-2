@@ -121,7 +121,28 @@ function buildHeadOfLine(): Project {
   return p;
 }
 
+/**
+ * 可靠传送会话专用拓扑：两台主机经一台交换机全双工互联，
+ * 单播路径稳定，便于在故障面板上按会话/方向/序次注入丢帧、重复与延迟。
+ */
+function buildReliable(): Project {
+  const p = createProject('可靠传送会话');
+  const sw = makeSwitch('SW1', 480, 320, { portCount: 4, bufferCapacity: 128, agingMs: 100000 });
+  const h1 = makeHost('H1', 140, 240, 1);
+  const h2 = makeHost('H2', 820, 400, 2);
+  [sw, h1, h2].forEach((d) => addDevice(p, d));
+  addLink(p, makeLink({ deviceId: h1.id, port: 0 }, { deviceId: sw.id, port: 0 }, RATE, PROP));
+  addLink(p, makeLink({ deviceId: h2.id, port: 0 }, { deviceId: sw.id, port: 1 }, RATE, PROP));
+  return p;
+}
+
 export const SCENARIOS: ScenarioDef[] = [
+  {
+    id: 'reliable',
+    title: '⓪ 可靠传送会话（两机经交换机）',
+    description: '两台主机经一台交换机互联。在底部「可靠会话」面板建会话发消息，用本地故障面板按会话、方向、发送序次确定性丢帧/重复/延迟，观察选择重传、去重与仅一次交付。',
+    build: buildReliable,
+  },
   {
     id: 'flood',
     title: '① 首次未知洪泛',

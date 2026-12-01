@@ -1,6 +1,8 @@
 // 实验台核心数据类型定义。
 // 所有帧均为内存中的虚构教学帧，不读取或发送任何真实网卡流量。
 
+import type { FrameReliableMeta, ReliableRuntime } from './reliable/types';
+
 /** 设备类型：主机或交换机 */
 export type DeviceKind = 'host' | 'switch';
 
@@ -69,6 +71,18 @@ export interface Frame {
    * 交换机收到预算为 0 的帧即丢弃；否则所有转发副本统一减 1。
    */
   budget: number;
+  /** 可靠会话帧元数据；普通手工教学帧不带此字段 */
+  reliable?: FrameReliableMeta;
+}
+
+/** 源主机网卡完成一次链路发送的事件（可靠会话计时器从该时刻起算） */
+export interface HostTxDoneEvent {
+  frameNo: number;
+  copyId: string;
+  hostId: string;
+  /** 序列化完成、网卡释放的模拟时刻 */
+  at: number;
+  reliable?: FrameReliableMeta;
 }
 
 /** 一条学习表项 */
@@ -104,6 +118,8 @@ export interface InFlightFrame {
   arriveAt: number;
   /** 开始发送的时刻（副本开始发送即释放缓冲） */
   sentAt: number;
+  /** 源主机网卡完成序列化的时刻（可靠会话计时器从该时刻起算；交换机副本等于 sentAt） */
+  txDoneAt: number;
 }
 
 /** 交换机内部可变运行态 */
@@ -144,7 +160,10 @@ export type LogKind =
   | 'age'         // 学习项老化
   | 'deliver'     // 帧交付主机
   | 'link-down'   // 拔线，在途帧丢弃
-  | 'link-up';    // 重插（不复活在途帧）
+  | 'link-up'     // 重插（不复活在途帧）
+  | 'fault-drop'      // 本地故障：确定性丢帧
+  | 'fault-duplicate' // 本地故障：确定性重复
+  | 'fault-delay';    // 本地故障：确定性延迟
 
 export interface LogEvent {
   /** 事件序号（暂停/恢复后保持连续） */
@@ -186,8 +205,12 @@ export interface Project {
   switchRuntime: Record<string, SwitchRuntime>;
   hostRuntime: Record<string, HostRuntime>;
   inFlight: InFlightFrame[];
+  /** 待处理的源主机链路发送完成事件（可靠层计时器起算与故障注入点） */
+  hostTxDones: HostTxDoneEvent[];
   logs: LogEvent[];
   hops: HopRecord[];
   /** 已发帧档案（发帧面板历史） */
   sentFrames: { frame: Frame; at: number; fromHostId: string }[];
+  /** 可靠传送会话层运行态（会话、发送窗、接收缓存、故障规则、交付日志） */
+  reliable: ReliableRuntime;
 }

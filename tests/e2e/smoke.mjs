@@ -36,7 +36,7 @@ async function sendFromHost(hostId, dst, bytes = 10, budget = 8) {
   await sleep(50);
 }
 async function runIdle() {
-  await page.getByRole('button', { name: /跑到静止/ }).click();
+  await page.locator('.sim-actions').getByRole('button', { name: /跑到静止/ }).click();
   await sleep(200);
 }
 const host = (s, name) => s.project.devices.find((d) => d.kind === 'host' && d.name === name);
@@ -189,6 +189,91 @@ if (after.project.now !== snapshot.now || after.project.logs.length !== snapshot
   throw new Error('IndexedDB 恢复后时钟/日志/事件序号不一致');
 }
 
+// ---------- 可靠传送会话：选择重传、确定性故障与仅一次交付 ----------
+await loadScenario('reliable');
+const relHost = (s) => s.project.devices.filter((d) => d.kind === 'host');
+const firstSession = (s) => Object.values(s.project.reliable.sessions)[0];
+
+// 实验 A：无故障基准 —— 3 块、零重传、零乱序峰值、交付一次
+await action('runReliableExperiment', 'clean');
+await runIdle();
+s = await getState();
+let st = firstSession(s);
+if (st.status !== 'delivered') throw new Error('可靠-基准：会话应交付，实际 ' + st.status);
+if (st.dataFrameCount !== 3) throw new Error('可靠-基准：数据帧应为 3（零重传），实际 ' + st.dataFrameCount);
+if (st.maxOutOfOrder !== 0) throw new Error('可靠-基准：乱序峰值应为 0');
+if (s.project.reliable.deliveries.length !== 1) throw new Error('可靠-基准：应用应只交付一次');
+if (s.project.reliable.deliveries[0].content !== 'ABCDEFGHIJ') throw new Error('可靠-基准：交付内容不一致');
+
+// 实验 B：三块窗口只丢首次中间块（data 序次 2 = 块 1 首传，一次性规则）
+await action('runReliableExperiment', 'middle-drop');
+await runIdle();
+s = await getState();
+st = firstSession(s);
+if (st.status !== 'delivered') throw new Error('可靠-丢中间块：会话应最终交付，实际 ' + st.status);
+if (st.dataFrameCount !== 4) throw new Error('可靠-丢中间块：应有 1 次重传（共 4 数据帧），实际 ' + st.dataFrameCount);
+if (st.maxOutOfOrder !== 1) throw new Error('可靠-丢中间块：乱序缓存峰值应为 1，实际 ' + st.maxOutOfOrder);
+if (s.project.reliable.deliveries.length !== 1) throw new Error('可靠-丢中间块：交付仍只能有一次');
+if (!s.project.reliable.events.some((e) => e.kind === 'fault-drop')) throw new Error('可靠-丢中间块：缺少故障丢帧事件');
+if (!s.project.reliable.events.some((e) => e.kind === 'data-retransmit')) throw new Error('可靠-丢中间块：缺少重传事件');
+
+// 实验 C：再丢确认帧（ack 序次 1）—— 块 0 重传一次、接收端去重、仍只交付一次
+await action('runReliableExperiment', 'ack-drop');
+await runIdle();
+s = await getState();
+st = firstSession(s);
+if (st.status !== 'delivered') throw new Error('可靠-丢确认：会话应最终交付，实际 ' + st.status);
+if (st.dataFrameCount !== 4) throw new Error('可靠-丢确认：应有 1 次块重传（共 4 数据帧），实际 ' + st.dataFrameCount);
+const block0 = st.cache.find((c) => c.seq === 0);
+if (!block0 || block0.arrivals !== 2) throw new Error('可靠-丢确认：块 0 应到达 2 次（去重），实际 ' + (block0?.arrivals));
+if (s.project.reliable.deliveries.length !== 1) throw new Error('可靠-丢确认：重复块不得重复交付');
+if (!st.sender.every((b) => b.acked)) throw new Error('可靠-丢确认：补发确认后所有块都应获确认');
+
+// 实验 D：取消隔离 —— 取消后用相同内容开新会话，旧数据不推进新游标
+await action('runReliableExperiment', 'clean');
+s = await getState();
+const oldCode = firstSession(s).session;
+await action('cancelReliable', oldCode);
+await runIdle();
+const [rh1, rh2] = relHost(await getState());
+const createR = await page.evaluate(([a, b]) => {
+  const rr = window.__lab.getState().createReliable(a, b, 'ABCDEFGHIJ', { blockSize: 4, windowSize: 3, timeoutMs: 120, maxRetries: 3 });
+  return rr;
+}, [rh1.id, rh2.id]);
+if (!createR || createR === oldCode) throw new Error('可靠-取消：新会话代号必须不同');
+await runIdle();
+s = await getState();
+const oldSt = s.project.reliable.sessions[oldCode];
+const newSt = s.project.reliable.sessions[createR];
+if (oldSt.status !== 'cancelled' || oldSt.recvBase !== 0) throw new Error('可靠-取消：旧会话游标不应被迟到帧推进');
+if (newSt.status !== 'delivered' || newSt.recvBase !== 3) throw new Error('可靠-取消：新会话应独立完成');
+if (s.project.reliable.deliveries.length !== 1 || s.project.reliable.deliveries[0].session !== createR) {
+  throw new Error('可靠-取消：只有新会话产生一次交付');
+}
+
+// 实验 E：刷新恢复 —— 重试次数与计时器随工程持久化，不获额外重试
+await action('runReliableExperiment', 'middle-drop');
+for (let i = 0; i < 4; i++) await page.getByRole('button', { name: /单步/ }).click();
+s = await getState();
+const beforeRel = {
+  session: firstSession(s).session,
+  dataFrames: firstSession(s).dataFrameCount,
+  nextSessionSeq: s.project.reliable.nextSessionSeq,
+};
+await sleep(400);
+await page.reload();
+await page.waitForFunction(() => window.__lab !== undefined);
+await sleep(300);
+s = await getState();
+const restoredSt = s.project.reliable.sessions[beforeRel.session];
+if (!restoredSt) throw new Error('可靠-刷新：会话现场未恢复');
+if (s.project.reliable.nextSessionSeq !== beforeRel.nextSessionSeq) throw new Error('可靠-刷新：会话代号计数未保持');
+await runIdle();
+s = await getState();
+const afterSt = s.project.reliable.sessions[beforeRel.session];
+if (afterSt.status !== 'delivered') throw new Error('可靠-刷新：恢复后会话应能继续到交付');
+if (afterSt.dataFrameCount !== 4) throw new Error('可靠-刷新：重传次数应与不刷新一致（4 数据帧），实际 ' + afterSt.dataFrameCount);
+
 if (errors.length) throw new Error('浏览器控制台错误：\n' + errors.join('\n'));
-console.log('SMOKE OK：六场景 + 队头阻塞对照 + 拔线 + IndexedDB 恢复全部通过，无控制台错误');
+console.log('SMOKE OK：六场景 + 队头阻塞 + 拔线 + IndexedDB + 可靠会话（基准/丢块/丢ACK/取消隔离/刷新恢复）全部通过，无控制台错误');
 await page.context().browser().close();

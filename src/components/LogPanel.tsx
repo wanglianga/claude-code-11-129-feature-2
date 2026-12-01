@@ -19,6 +19,9 @@ const KIND_LABEL: Record<LogKind, { text: string; cls: string }> = {
   deliver: { text: '交付主机', cls: 'log-deliver' },
   'link-down': { text: '拔线', cls: 'log-link' },
   'link-up': { text: '重插', cls: 'log-link' },
+  'fault-drop': { text: '故障丢帧', cls: 'log-drop' },
+  'fault-duplicate': { text: '故障重复', cls: 'log-flood' },
+  'fault-delay': { text: '故障延迟', cls: 'log-move' },
 };
 
 const FILTERS: { id: LogKind | 'all' | 'drop'; label: string }[] = [
@@ -45,7 +48,7 @@ export function LogPanel() {
   const visible = useMemo(() => {
     const all = logs.slice(-400);
     if (filter === 'all') return all;
-    if (filter === 'drop') return all.filter((l) => l.kind.startsWith('drop'));
+    if (filter === 'drop') return all.filter((l) => l.kind.startsWith('drop') || l.kind === 'fault-drop');
     if (filter === 'flood') return all.filter((l) => l.kind === 'flood' || l.kind === 'unicast');
     if (filter === 'learn') return all.filter((l) => l.kind === 'learn' || l.kind === 'move' || l.kind === 'age');
     return all.filter((l) => l.kind === filter);

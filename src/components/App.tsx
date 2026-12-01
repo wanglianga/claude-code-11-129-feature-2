@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Canvas } from './Canvas';
 import { Inspector } from './Inspector';
 import { LogPanel } from './LogPanel';
+import { ReliablePanel } from './ReliablePanel';
 import { SimBar } from './SimBar';
 import { Toolbar } from './Toolbar';
 import { useLab } from '../state/labStore';
@@ -11,6 +12,7 @@ export function App() {
   const notice = useLab((s) => s.notice);
   const autoSave = useLab((s) => s.autoSave);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [reliableOpen, setReliableOpen] = useState(true);
   const { setNotice, persistAutosave, refreshSaved } = useLab.getState();
 
   useEffect(() => {
@@ -45,6 +47,12 @@ export function App() {
           </button>
         </div>
         <Inspector />
+      </div>
+      <div className="reliable-dock">
+        <button className="btn btn-small reliable-dock-toggle" onClick={() => setReliableOpen((v) => !v)}>
+          {reliableOpen ? '收起可靠会话面板 ▾' : '展开可靠会话面板 ▴'}
+        </button>
+        {reliableOpen && <ReliablePanel />}
       </div>
       <LogPanel />
       {notice && (

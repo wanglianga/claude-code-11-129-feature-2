@@ -8,6 +8,7 @@ import {
   SwitchConfig,
   SwitchRuntime,
 } from './types';
+import { createReliableRuntime } from './reliable/runtime';
 import { macFromIndex } from './validation';
 
 let seq = 1;
@@ -43,9 +44,11 @@ export function createProject(name = '未命名工程'): Project {
     switchRuntime: {},
     hostRuntime: {},
     inFlight: [],
+    hostTxDones: [],
     logs: [],
     hops: [],
     sentFrames: [],
+    reliable: createReliableRuntime(),
   };
 }
 
@@ -129,16 +132,23 @@ export function resizeSwitchPorts(project: Project, sw: SwitchConfig, portCount:
   rt.transmitting.length = portCount;
 }
 
-/** 清空所有模拟运行态，保留拓扑与链路/学习参数 */
+/**
+ * 清空所有模拟运行态，保留拓扑与链路/学习参数。
+ * 可靠会话整体重开（会话代号计数复位），但用户在故障面板配置的故障规则保留，便于复跑实验。
+ */
 export function resetSimulation(project: Project): void {
+  const keptFaults = project.reliable?.faults ?? [];
   project.now = 0;
   project.nextFrameNo = 1;
   project.nextEventSeq = 1;
   project.nextCopyId = 1;
   project.inFlight = [];
+  project.hostTxDones = [];
   project.logs = [];
   project.hops = [];
   project.sentFrames = [];
+  project.reliable = createReliableRuntime();
+  project.reliable.faults = keptFaults;
   for (const d of project.devices) {
     if (d.kind === 'switch') project.switchRuntime[d.id] = createSwitchRuntime(d);
     else project.hostRuntime[d.id] = createHostRuntime();

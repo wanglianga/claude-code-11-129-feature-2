@@ -1,6 +1,7 @@
 import { openDB, type IDBPDatabase } from 'idb';
 import { Project } from '../sim/types';
 import { validateTopology } from '../sim/validation';
+import { migrateReliableRuntime } from '../sim/reliable/runtime';
 
 /**
  * IndexedDB 工程仓库。
@@ -112,6 +113,7 @@ function migrate(raw: unknown): Project {
   p.logs ??= [];
   p.hops ??= [];
   p.inFlight ??= [];
+  p.hostTxDones ??= [];
   p.sentFrames ??= [];
   p.switchRuntime ??= {};
   p.hostRuntime ??= {};
@@ -119,6 +121,9 @@ function migrate(raw: unknown): Project {
   p.nextFrameNo ??= 1;
   p.nextEventSeq ??= 1;
   p.nextCopyId ??= 1;
+  p.reliable = migrateReliableRuntime(p.reliable);
+  // 旧版本在途帧没有 txDoneAt 字段：用 sentAt 兜底（主机直连场景两者语义一致）
+  for (const f of p.inFlight) f.txDoneAt ??= f.sentAt;
   for (const h of Object.values(p.hostRuntime)) {
     h.received ??= [];
     h.linkBusyUntil ??= 0;

@@ -165,18 +165,19 @@ export function Canvas() {
         const t = packetProgress(f.sentAt, f.arriveAt, project.now);
         const pos = lerp(a, b, t);
         const isTracked = tracked === f.frame.frameNo;
+        const isReliable = !!f.frame.reliable;
         return (
           <g key={f.copyId} className="inflight">
             <circle
               cx={pos.x}
               cy={pos.y}
               r={isTracked ? 11 : 8}
-              fill={frameColor(f.frame.frameNo)}
-              stroke={isTracked ? '#f8fafc' : '#0f172a'}
+              fill={isReliable ? '#0ea5e9' : frameColor(f.frame.frameNo)}
+              stroke={isTracked ? '#f8fafc' : isReliable ? '#bae6fd' : '#0f172a'}
               strokeWidth={isTracked ? 2 : 1}
             />
             <text x={pos.x} y={pos.y + 3.5} className="inflight-label">
-              {f.frame.frameNo}
+              {isReliable ? (f.frame.reliable!.seq >= 0 ? f.frame.reliable!.seq : f.frame.reliable!.pduKind === 'ack' ? 'A' : 'H') : f.frame.frameNo}
             </text>
           </g>
         );

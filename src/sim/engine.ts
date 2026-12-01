@@ -12,6 +12,16 @@ import {
   SwitchRuntime,
 } from './types';
 import { isBroadcast, serializationMs, validateFrameInput } from './validation';
+import { ReliableManager } from './reliable/manager';
+import {
+  FrameReliableMeta,
+  ReliableTransport,
+  ReliableTransportRequest,
+} from './reliable/types';
+import { utf8Bytes } from './reliable/sha256';
+
+/** 可靠会话帧的转发预算：教学两机经单交换机场景足够，预算逐跳减 1 */
+const RELIABLE_BUDGET = 16;
 
 /**
  * 二层转发离散事件模拟引擎。
@@ -28,6 +38,20 @@ import { isBroadcast, serializationMs, validateFrameInput } from './validation';
  */
 export class Engine {
   constructor(public state: Project) {}
+
+  private _reliable: ReliableManager | null = null;
+
+  /** 可靠会话管理器（与 Engine 一样按工程现场临时构造，不持有跨刷新状态） */
+  get reliable(): ReliableManager {
+    if (!this._reliable) {
+      const transport: ReliableTransport = {
+        now: () => this.state.now,
+        enqueue: (req) => this.sendReliable(req),
+      };
+      this._reliable = new ReliableManager(this.state, transport);
+    }
+    return this._reliable;
+  }
 
   private deviceIndex(deviceId: string): number {
     const i = this.state.devices.findIndex((d) => d.id === deviceId);
@@ -78,29 +102,33 @@ export class Engine {
     return `c${this.state.nextCopyId++}`;
   }
 
-  /** 网络是否已无帧活动（队列、发送器、在途均空；学习项老化仍可有待处理时刻） */
+  /** 网络是否已无帧活动（队列、发送器、在途、主机发送完成事件均空；可靠计时器全部解除） */
   get isIdle(): boolean {
-    if (this.state.inFlight.length > 0) return false;
+    if (this.state.inFlight.length > 0 || this.state.hostTxDones.length > 0) return false;
     for (const id of Object.keys(this.state.switchRuntime)) {
       const rt = this.state.switchRuntime[id];
       if (rt.sharedQueue.length > 0 || rt.portQueues.some((q) => q.length > 0)) return false;
       if (rt.transmitting.some((t) => t !== null)) return false;
     }
+    if (this.reliable.nextTimerTime() !== null) return false;
     return true;
   }
 
-  /** 下一个事件时刻：发送完成、在途到达、学习项老化三者取最早 */
+  /** 下一个事件时刻：主机发送完成、交换机发送完成、在途到达、学习项老化、可靠计时器取最早 */
   nextEventTime(): number | null {
     let t: number | null = null;
     const consider = (x: number) => {
       if (t === null || x < t) t = x;
     };
+    for (const ev of this.state.hostTxDones) consider(ev.at);
     for (const sw of this.state.devices.filter((d): d is SwitchConfig => d.kind === 'switch')) {
       const rt = this.state.switchRuntime[sw.id];
       for (const tx of rt.transmitting) if (tx !== null) consider(tx.finishAt);
       for (const e of rt.table) consider(e.learnedAt + sw.agingMs);
     }
     for (const f of this.state.inFlight) consider(f.arriveAt);
+    const reliableTimer = this.reliable.nextTimerTime();
+    if (reliableTimer !== null) consider(reliableTimer);
     return t;
   }
 
@@ -119,13 +147,72 @@ export class Engine {
     if (!link) return { ok: false, error: '主机未接线或链路已断开，无法发送' };
 
     const frame: Frame = { frameNo: this.state.nextFrameNo++, ...checked.frame };
-    const peer = this.peerOf(link, hostId, 0);
+    const r = this.launchFromHost(hostId, frame, link);
+    if (!r.ok) return r;
+    this.state.sentFrames.push({ frame, at: this.state.now, fromHostId: hostId });
+    this.log('send', `${host.name} 发出帧 #${frame.frameNo}：${frame.src} → ${frame.dst}，载荷 ${frame.payloadBytes}B，预算 ${frame.budget}`, {
+      deviceId: hostId,
+      frameNo: frame.frameNo,
+    });
+    this.hop({
+      frameNo: frame.frameNo,
+      copyId: r.copyId,
+      deviceId: hostId,
+      inPort: null,
+      action: 'send',
+      outPorts: [],
+      note: `序列化 ${r.ser}ms + 传播 ${link.propagationMs}ms，完整帧将于 t=${r.arriveAt}ms 到达；源主机发送完成 t=${r.txDoneAt}ms`,
+    });
+    return { ok: true, frame };
+  }
+
+  /**
+   * 可靠会话传输适配器：把 PDU 帧排入主机单网卡 FIFO。
+   * 重传帧与普通帧走完全相同的入口，同样进入交换机队列，不享有任何特权通道。
+   */
+  private sendReliable(
+    req: ReliableTransportRequest,
+  ): { ok: true; frameNo: number; txDoneAt: number; arriveAt: number } | { ok: false; error: string } {
+    const host = this.hostCfg(req.fromHostId);
+    if (!host) return { ok: false, error: '发送方主机不存在' };
+    const peerHost = this.hostCfg(req.toHostId);
+    if (!peerHost) return { ok: false, error: '接收方主机不存在' };
+    const link = this.linkOnPort(req.fromHostId, 0);
+    if (!link) return { ok: false, error: '主机未接线或链路已断开，无法发送' };
+    const checked = validateFrameInput({
+      src: host.mac,
+      dst: peerHost.mac,
+      payloadBytes: req.payloadBytes,
+      budget: RELIABLE_BUDGET,
+    });
+    if (!checked.ok) return { ok: false, error: checked.error };
+
+    const meta: FrameReliableMeta = { ...req.meta, payloadText: req.payloadText };
+    const frame: Frame = { frameNo: this.state.nextFrameNo++, ...checked.frame, reliable: meta };
+    const r = this.launchFromHost(req.fromHostId, frame, link);
+    if (!r.ok) return r;
+    this.state.sentFrames.push({ frame, at: this.state.now, fromHostId: req.fromHostId });
+    this.log('send', `${host.name} 发出可靠会话帧 #${frame.frameNo}（${meta.session} · ${meta.direction}#${meta.sendOrder} · ${meta.pduKind}${meta.seq >= 0 ? ` 块${meta.seq}` : ''}）`, {
+      deviceId: req.fromHostId,
+      frameNo: frame.frameNo,
+    });
+    return { ok: true, frameNo: frame.frameNo, txDoneAt: r.txDoneAt, arriveAt: r.arriveAt };
+  }
+
+  /** 把一帧从主机网卡排入在途表，并登记主机链路发送完成事件 */
+  private launchFromHost(
+    hostId: string,
+    frame: Frame,
+    link: LinkConfig,
+  ): { ok: true; copyId: string; ser: number; txDoneAt: number; arriveAt: number } | { ok: false; error: string } {
     const ser = serializationMs(frame.payloadBytes, link.rateBytesPerMs);
     const hostRt = this.state.hostRuntime[hostId];
     // 主机只有一块网卡：连发帧依次序列化，出口占用期间后续帧排队
     const sentAt = Math.max(this.state.now, hostRt.linkBusyUntil);
-    hostRt.linkBusyUntil = sentAt + ser;
-    const arriveAt = sentAt + ser + link.propagationMs;
+    const txDoneAt = sentAt + ser;
+    hostRt.linkBusyUntil = txDoneAt;
+    const arriveAt = txDoneAt + link.propagationMs;
+    const peer = this.peerOf(link, hostId, 0);
     const copyId = this.nextCopyId();
     const inFlight: InFlightFrame = {
       copyId,
@@ -134,24 +221,94 @@ export class Engine {
       from: { deviceId: hostId, port: 0 },
       to: { deviceId: peer.deviceId, port: peer.port },
       sentAt,
+      txDoneAt,
       arriveAt,
     };
     this.state.inFlight.push(inFlight);
-    this.state.sentFrames.push({ frame, at: this.state.now, fromHostId: hostId });
-    this.log('send', `${host.name} 发出帧 #${frame.frameNo}：${frame.src} → ${frame.dst}，载荷 ${frame.payloadBytes}B，预算 ${frame.budget}`, {
-      deviceId: hostId,
-      frameNo: frame.frameNo,
-    });
-    this.hop({
-      frameNo: frame.frameNo,
-      copyId,
-      deviceId: hostId,
-      inPort: null,
-      action: 'send',
-      outPorts: [],
-      note: `序列化 ${ser}ms + 传播 ${link.propagationMs}ms，完整帧将于 t=${arriveAt}ms 到达`,
-    });
-    return { ok: true, frame };
+    if (frame.reliable) {
+      this.state.hostTxDones.push({
+        frameNo: frame.frameNo,
+        copyId,
+        hostId,
+        at: txDoneAt,
+        reliable: frame.reliable,
+      });
+    }
+    return { ok: true, copyId, ser, txDoneAt, arriveAt };
+  }
+
+  /** 源主机链路发送完成事件：确定性故障注入 + 可靠层计时器起算 */
+  private handleHostTxDone(ev: NonNullable<Project['hostTxDones']>[number]): void {
+    const meta = ev.reliable;
+    if (!meta) return;
+    const effect = this.reliable.matchFault(meta);
+    if (effect) {
+      this.reliable.noteFaultApplied(effect.ruleId, meta, ev.at);
+      if (effect.action === 'drop') {
+        // 丢帧：帧在完成链路发送后消失，发送方对此无感知——计时器照常起算，到期后重传
+        this.state.inFlight = this.state.inFlight.filter((f) => f.copyId !== ev.copyId);
+        this.log('fault-drop', `本地故障丢弃可靠帧 #${ev.frameNo}（${meta.session} · ${meta.direction}#${meta.sendOrder}），不进入对端接收；发送方计时器照常起算`, {
+          deviceId: ev.hostId,
+          frameNo: ev.frameNo,
+        });
+        if (!meta.replay) this.reliable.onLinkTxDone(meta, ev.at);
+        return;
+      }
+      if (effect.action === 'delay') {
+        // 延迟：帧保留在链路/队列中，到达时刻整体后移；计时器仍从本次发送完成时刻起算
+        const target = this.state.inFlight.find((f) => f.copyId === ev.copyId);
+        if (target) {
+          target.arriveAt += effect.delayMs;
+          meta.delayed = true;
+          this.log('fault-delay', `本地故障延迟可靠帧 #${ev.frameNo} +${effect.delayMs}ms，新到达时刻 t=${target.arriveAt}ms`, {
+            deviceId: ev.hostId,
+            frameNo: ev.frameNo,
+          });
+        }
+        this.reliable.onLinkTxDone(meta, ev.at);
+        return;
+      }
+      // duplicate：原帧照常前进，额外复制一份重放帧重新进入主机网卡 FIFO 与交换机队列
+      this.log('fault-duplicate', `本地故障复制可靠帧 #${ev.frameNo}（${meta.session} · ${meta.direction}#${meta.sendOrder}），重放副本重新进入链路`, {
+        deviceId: ev.hostId,
+        frameNo: ev.frameNo,
+      });
+      this.launchReplay(ev.hostId, meta);
+      this.reliable.onLinkTxDone(meta, ev.at);
+      return;
+    }
+    // 重放副本不重复匹配故障、不重复起算计时器；延迟帧正常起算
+    if (!meta.replay) this.reliable.onLinkTxDone(meta, ev.at);
+  }
+
+  /** 故障重复：构造同内容重放帧（新帧号），重新排队经过交换机 */
+  private launchReplay(hostId: string, meta: FrameReliableMeta): void {
+    const link = this.linkOnPort(hostId, 0);
+    if (!link) return;
+    const host = this.hostCfg(hostId)!;
+    const session = this.state.reliable.sessions[meta.session];
+    const dstMac =
+      meta.direction === 'ack' || meta.pduKind === 'hello-ack'
+        ? this.hostCfg(session?.initiatorId ?? '')?.mac
+        : this.hostCfg(session?.responderId ?? '')?.mac;
+    if (!dstMac) return;
+    const replayMeta: FrameReliableMeta = { ...meta, replay: true };
+    const frame: Frame = {
+      frameNo: this.state.nextFrameNo++,
+      src: host.mac,
+      dst: dstMac,
+      payloadBytes: utf8Bytes(meta.payloadText).length,
+      budget: RELIABLE_BUDGET,
+      reliable: replayMeta,
+    };
+    const r = this.launchFromHost(hostId, frame, link);
+    if (r.ok) {
+      this.state.sentFrames.push({ frame, at: this.state.now, fromHostId: hostId });
+      this.log('send', `${host.name} 发出故障重放帧 #${frame.frameNo}（${meta.session} · ${meta.direction}#${meta.sendOrder} 副本）`, {
+        deviceId: hostId,
+        frameNo: frame.frameNo,
+      });
+    }
   }
 
   /** 拔线 / 重插。拔线丢弃在途帧与该端口排队副本，重插不复活任何帧 */
@@ -199,7 +356,14 @@ export class Engine {
     this.state.now = t;
     const before = this.state.logs.length;
 
-    // 1a. 发送完成：释放出口发送器
+    // 1a. 源主机链路发送完成：先做确定性故障注入，再把完成时刻交给可靠层起算计时器
+    const txDones = this.state.hostTxDones
+      .filter((e) => e.at === t)
+      .sort((a, b) => a.frameNo - b.frameNo);
+    this.state.hostTxDones = this.state.hostTxDones.filter((e) => e.at !== t);
+    for (const ev of txDones) this.handleHostTxDone(ev);
+
+    // 1b. 交换机发送完成：释放出口发送器
     for (const [id, rt] of Object.entries(this.state.switchRuntime)) {
       rt.transmitting.forEach((tx, port) => {
         if (tx && tx.finishAt === t) {
@@ -213,7 +377,7 @@ export class Engine {
       });
     }
 
-    // 1b. 学习项到期（按最后一次收到该源的模拟时刻老化）
+    // 1c. 学习项到期（按最后一次收到该源的模拟时刻老化）
     for (const [id, rt] of Object.entries(this.state.switchRuntime)) {
       const sw = this.switchCfg(id);
       if (!sw) continue;
@@ -227,7 +391,7 @@ export class Engine {
       }
     }
 
-    // 2. 到达：按 帧号 → 设备号 → 端口号 排序
+    // 2. 到达：按 帧号 → 设备号 → 端口号 排序（可靠 ACK 在此阶段先于同刻超时处理）
     const arrivals = this.state.inFlight
       .filter((f) => f.arriveAt === t)
       .sort((x, y) => {
@@ -239,7 +403,10 @@ export class Engine {
     this.state.inFlight = this.state.inFlight.filter((f) => f.arriveAt !== t);
     for (const f of arrivals) this.handleArrival(f);
 
-    // 3. 启动可发送队列
+    // 3. 可靠会话计时器到期：同刻到达的确认已在上一步处理，已确认块的迟到计时器自然失效
+    this.reliable.fireTimeouts(t);
+
+    // 4. 启动可发送队列
     this.startQueues(t);
 
     return this.state.logs.slice(before);
@@ -286,8 +453,13 @@ export class Engine {
         inPort: f.to.port,
         action: 'deliver',
         outPorts: [],
-        note: '主机完整收帧，上交协议栈（教学模型中记入接收档案）',
+        note: f.frame.reliable
+          ? '主机完整收帧，上交可靠会话层处理（去重、确认与按序交付）'
+          : '主机完整收帧，上交协议栈（教学模型中记入接收档案）',
       });
+      if (f.frame.reliable) {
+        this.reliable.onFrameArrival(target.id, f.frame.reliable, this.state.now);
+      }
       return;
     }
 
@@ -562,6 +734,7 @@ export class Engine {
       from: { deviceId: switchId, port: qf.outPort },
       to: { deviceId: peer.deviceId, port: peer.port },
       sentAt: t,
+      txDoneAt: finishAt,
       arriveAt: finishAt + link.propagationMs, // 完整帧到达才处理
     });
   }

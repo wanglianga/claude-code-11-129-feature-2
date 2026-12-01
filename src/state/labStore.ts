@@ -84,6 +84,25 @@ interface LabState {
   ) => void;
 
   sendFrame: (hostId: string, dst: string, payloadBytes: number, budget: number) => Frame | null;
+  createReliable: (
+    senderId: string,
+    receiverId: string,
+    message: string,
+    opts: { blockSize: number; windowSize: number; timeoutMs: number; maxRetries: number },
+  ) => string | null;
+  cancelReliable: (code: string) => void;
+  addFaultRule: (rule: {
+    session: string;
+    direction: 'data' | 'ack' | 'control';
+    sendOrder: number;
+    action: 'drop' | 'duplicate' | 'delay';
+    delayMs: number;
+    once: boolean;
+  }) => void;
+  removeFaultRule: (id: string) => void;
+  clearFaultRules: () => void;
+  /** 一键编排可靠会话教学实验：重置运行态 → 建三块消息会话 → 注入确定性故障 */
+  runReliableExperiment: (kind: 'clean' | 'middle-drop' | 'ack-drop') => void;
   step: () => number;
   runUntil: (target: number) => void;
   runIdle: () => void;
@@ -293,6 +312,71 @@ export const useLab = create<LabState>((set, get) => {
       }
       bump({ notice: `帧 #${r.frame.frameNo} 已进入发送网卡`, trackedFrameNo: r.frame.frameNo });
       return r.frame;
+    },
+
+    createReliable: (senderId, receiverId, message, opts) => {
+      const r = eng().reliable.createSession(senderId, receiverId, message, opts);
+      if (!r.ok) {
+        set({ notice: r.error });
+        return null;
+      }
+      bump({ notice: `可靠会话 ${r.session} 已建立，正在握手传送` });
+      return r.session;
+    },
+
+    cancelReliable: (code) => {
+      eng().reliable.cancelSession(code);
+      bump({ notice: `会话 ${code} 已取消，旧确认与旧数据不再推进新游标` });
+    },
+
+    addFaultRule: (rule) => {
+      eng().reliable.addFault(rule);
+      bump({ notice: `故障规则已加入：${rule.direction} 方向序次 ${rule.sendOrder} → ${rule.action}` });
+    },
+
+    removeFaultRule: (id) => {
+      eng().reliable.removeFault(id);
+      bump();
+    },
+
+    clearFaultRules: () => {
+      eng().reliable.clearFaults();
+      bump({ notice: '故障规则已清空' });
+    },
+
+    runReliableExperiment: (kind) => {
+      const p = get().project;
+      const hosts = p.devices.filter((d) => d.kind === 'host');
+      if (hosts.length < 2) {
+        set({ notice: '可靠会话实验需要至少两台主机，请先载入「可靠传送会话」场景' });
+        return;
+      }
+      resetSimulation(p); // 保留拓扑；故障规则随后重建
+      const e = eng();
+      e.reliable.clearFaults();
+      const [h1, h2] = hosts;
+      // 10 字节消息按 4 字节切块 → 3 块（4/4/2），窗口 3，正好覆盖题面三块窗口实验
+      const opts = { blockSize: 4, windowSize: 3, timeoutMs: 120, maxRetries: 3 };
+      const r = e.reliable.createSession(h1.id, h2.id, 'ABCDEFGHIJ', opts);
+      if (!r.ok) {
+        set({ notice: r.error });
+        bump();
+        return;
+      }
+      if (kind === 'middle-drop') {
+        // 数据方向序次 2 恰为块 1 的首次发送（序次 1=块0、序次 2=块1、序次 3=块2）
+        e.reliable.addFault({ session: '', direction: 'data', sendOrder: 2, action: 'drop', delayMs: 0, once: true });
+      } else if (kind === 'ack-drop') {
+        // 确认方向序次 1 即块 0 的首个 ACK，丢失后触发块 0 重传与接收端去重
+        e.reliable.addFault({ session: '', direction: 'ack', sendOrder: 1, action: 'drop', delayMs: 0, once: true });
+      }
+      bump({
+        notice:
+          kind === 'clean'
+            ? `无故障基准会话 ${r.session} 已建立`
+            : `实验会话 ${r.session} 已建立并注入「${kind === 'middle-drop' ? '丢首次中间块' : '丢首个确认帧'}」故障`,
+        running: true,
+      });
     },
 
     step: () => {
